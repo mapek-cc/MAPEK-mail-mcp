@@ -1,0 +1,6 @@
+{
+  "from": "agent@mapek.cc",
+  "fromName": "Mapek Agent",
+  "defaultTo": "marc-andre@mapek.cc",
+  "allowedDomains": ["mapek.cc"]
+}
