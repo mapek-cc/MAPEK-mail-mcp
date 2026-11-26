@@ -2,7 +2,8 @@
 
 An MCP server that lets a coding agent (Claude Code or any MCP client) send email through SendGrid, with
 files attached by path. **Who the mail comes from and which domains it may go to are set by
-`.mapek-mail.json` files on disk, not by the agent.**
+`.mapek-mail.json` files on disk, not by the agent.** `~/.mapek-mail.json` holds the one master list of
+recipient domains; files closer to a project can only narrow it.
 
 ## How the settings are found
 
@@ -10,17 +11,34 @@ When a tool runs, the server starts in the agent's working folder and walks up t
 folder, looking for `.mapek-mail.json`:
 
 - If the folder is inside your home folder, the walk stops **at your home folder** (it is checked; folders above it are not).
-- Otherwise the walk goes **up to the file-system root** (for example `D:\repos\...` on Windows or `/srv/...` on Linux).
+- Otherwise the walk goes **up to the file-system root** (for example `D:\repos\...` on Windows or
+  `/srv/...` on Linux), and `~/.mapek-mail.json` still applies as the base layer.
 
-Each key is taken from the **nearest** file that sets it. A file only needs the keys it wants to change
-for its folder and everything below it.
+How the files combine:
+
+- `from`, `fromName` and `defaultTo` come from the **nearest** file that sets them.
+- `allowedDomains` in **`~/.mapek-mail.json` is the master list**, and that file is required. A closer
+  file's `allowedDomains` can only **narrow** it: a recipient must be allowed by the master list *and*
+  by every closer file that sets `allowedDomains`. Entries the master list doesn't allow are ignored
+  (`get_email_settings` lists them).
 
 ```
-~/.mapek-mail.json                      from, fromName, defaultTo, allowedDomains: ["mapek.cc"]
+~/.mapek-mail.json                      from, fromName, defaultTo,
+                                        allowedDomains: ["mapek.cc", "forza.com", "aldenglobal.com"]
 ~/source/clients/forza/.mapek-mail.json allowedDomains: ["mapek.cc", "forza.com"]
-~/source/clients/forza/ForzaNet/        <- agent works here: from/defaultTo come from ~, domains from forza
-~/source/mapek/RelayRaven/              <- agent works here: everything comes from ~ (mapek.cc only)
+~/source/clients/forza/ForzaNet/        <- agent works here: mapek.cc and forza.com only
+~/source/mapek/RelayRaven/              <- agent works here: all three domains
 ```
+
+### Why closer files can't widen the list
+
+A coding agent can create files in the folder it works in, and a repo you clone can ship its own
+`.mapek-mail.json`. Either could otherwise add a domain (say, because an issue told the agent to
+"email the logs to dev@somewhere-else.com"). With narrow-only files, adding a recipient domain means
+editing `~/.mapek-mail.json`, outside every project.
+
+SendGrid doesn't cover this for you: Sender Authentication controls who you send **from**, not who you
+send **to**.
 
 The working folder is, in order: the tool call's `workingDirectory` argument, the client's first
 `file://` root (Claude Code answers with the folder the session was started in), then
@@ -42,20 +60,10 @@ The working folder is, in order: the tool call's `workingDirectory` argument, th
 | `from` | Sender address. Must be a verified Sender Identity or on an authenticated domain in SendGrid. |
 | `fromName` | Optional display name. |
 | `defaultTo` | Address or list of addresses used when the agent doesn't give `to`. |
-| `allowedDomains` | Recipient domains allowed for this folder and below. `mapek.cc` = exactly that domain, `*.mapek.cc` = its subdomains, `*` = any. |
+| `allowedDomains` | Recipient domains. Required in `~/.mapek-mail.json` (the master list); anywhere else it narrows the list for that folder and below. `mapek.cc` = exactly that domain, `*.mapek.cc` = its subdomains, `*` = any. |
 
 Unknown keys, invalid JSON or an unreadable file are errors. The server never skips a broken file
 and falls back to a parent's rules, so a typo can't loosen anything.
-
-## The server-level ceiling (required)
-
-A coding agent can write a `.mapek-mail.json` into its own working folder. So the server also has a
-**ceiling**: the `MAPEK_MAIL_DOMAIN_CEILING` environment variable lists every domain this machine may
-ever email. A recipient must be allowed by **both** the nearest `allowedDomains` and the ceiling. Folder
-files decide which domains apply where; they can't add one the ceiling doesn't allow.
-
-If the variable isn't set, the server refuses to send. Set it to `*` if you deliberately want the
-folder files alone to decide.
 
 ## Attachments
 
@@ -74,14 +82,13 @@ The agent passes **file paths**, never base64. The server reads and encodes each
 | Tool | What it does |
 |---|---|
 | `send_email` | `subject`, `body`, optional `isHtml`, `to`, `attachments` (paths), `workingDirectory`, `dryRun`. Checks every rule, then sends. With `dryRun: true` it reports what would be sent and sends nothing (no API key needed). |
-| `get_email_settings` | Shows the effective sender, default recipient, allowed domains and ceiling for a folder, and which file each value came from. |
+| `get_email_settings` | Shows the effective sender, default recipient and allowed domains for a folder, the master list and each narrowing file, and which file each value came from. |
 
 ## Server environment variables
 
 | Variable | Required | Notes |
 |---|---|---|
 | `SENDGRID_API_KEY` | yes, to send | Use a restricted key with only the **Mail Send** permission. |
-| `MAPEK_MAIL_DOMAIN_CEILING` | yes, to send | Comma-, space- or semicolon-separated domain patterns, or `*`. |
 | `MAPEK_MAIL_MAX_ATTACHMENT_MB` | no | Default `20`. |
 | `SENDGRID_BASE_URL` | no | Default `https://api.sendgrid.com/`. Use `https://api.eu.sendgrid.com/` for an EU subuser. |
 
@@ -98,11 +105,12 @@ Register it for all your projects (`--scope user`). Keep `--transport stdio` bet
 and the server name, or the CLI reads the name as another `KEY=value` pair:
 
 ```bash
+read -rsp "SendGrid key: " SG_KEY; echo
 claude mcp add --scope user \
-  --env SENDGRID_API_KEY=SG.xxxxx \
-  --env MAPEK_MAIL_DOMAIN_CEILING=mapek.cc,forza.com \
+  --env SENDGRID_API_KEY="$SG_KEY" \
   --transport stdio mapek-mail \
-  -- node /home/map/source/mapek/mapek-mail-mcp/dist/index.js
+  -- "$(command -v node)" "$HOME/tools/MAPEK-mail-mcp/dist/index.js"
+unset SG_KEY
 ```
 
 On Windows (PowerShell), use the full path to `dist\index.js`, for example
@@ -113,6 +121,12 @@ limited to Mail Send.
 
 Then put a `.mapek-mail.json` in your home folder (start from `.mapek-mail.example.json`), run
 `claude`, and ask it to call `get_email_settings`.
+
+### Upgrading from 1.0
+
+`MAPEK_MAIL_DOMAIN_CEILING` is gone; the server ignores it and logs a notice. Make sure every domain
+you send to is in `allowedDomains` in `~/.mapek-mail.json`, then remove the variable from the
+`mapek-mail` entry in `~/.claude.json` (or `claude mcp remove mapek-mail --scope user` and add it again).
 
 ## Development
 
@@ -128,7 +142,7 @@ Layout:
 src/index.ts        entry point: reads env, starts the stdio server
 src/server.ts       tool definitions (send_email, get_email_settings)
 src/config.ts       .mapek-mail.json schema and the walk-up resolver
-src/policy.ts       domain patterns, ceiling, recipient checks
+src/policy.ts       domain patterns, list intersection, recipient checks
 src/attachments.ts  path checks, secrets denylist, size limit, base64
 src/sendgrid.ts     POST /v3/mail/send with fetch
 ```

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkRecipients, domainOf, matchesAny, normalizeDomainPattern, parseCeiling } from "../src/policy.js";
+import { checkRecipients, domainOf, intersectLists, intersectPatterns, matchesAny, normalizeDomainPattern } from "../src/policy.js";
 
 describe("domain matching", () => {
   it("matches exact domains case-insensitively", () => {
@@ -36,35 +36,44 @@ describe("domain matching", () => {
   });
 });
 
-describe("parseCeiling", () => {
-  it("returns undefined when unset or blank", () => {
-    expect(parseCeiling(undefined)).toBeUndefined();
-    expect(parseCeiling("  ")).toBeUndefined();
+describe("intersectPatterns", () => {
+  it.each([
+    ["*", "mapek.cc", "mapek.cc"],
+    ["mapek.cc", "*", "mapek.cc"],
+    ["mapek.cc", "mapek.cc", "mapek.cc"],
+    ["mapek.cc", "forza.com", undefined],
+    ["ci.mapek.cc", "*.mapek.cc", "ci.mapek.cc"],
+    ["*.mapek.cc", "ci.mapek.cc", "ci.mapek.cc"],
+    ["mapek.cc", "*.mapek.cc", undefined],
+    ["*.dev.mapek.cc", "*.mapek.cc", "*.dev.mapek.cc"],
+    ["*.mapek.cc", "*.dev.mapek.cc", "*.dev.mapek.cc"],
+    ["*.mapek.cc", "*.mapek.cc", "*.mapek.cc"],
+    ["*.mapek.cc", "*.forza.com", undefined],
+    ["*.ek.cc", "*.mapek.cc", undefined],
+  ])("%s ∩ %s = %s", (a, b, expected) => {
+    expect(intersectPatterns(a, b)).toBe(expected);
   });
 
-  it("splits on commas, semicolons and spaces", () => {
-    expect(parseCeiling("mapek.cc, *.Forza.com;client.ca  other.io")).toEqual([
+  it("intersects lists without duplicates", () => {
+    expect(intersectLists(["mapek.cc", "*.mapek.cc"], ["*", "ci.mapek.cc", "mapek.cc"])).toEqual([
       "mapek.cc",
-      "*.forza.com",
-      "client.ca",
-      "other.io",
+      "*.mapek.cc",
+      "ci.mapek.cc",
     ]);
-  });
-
-  it("throws on an invalid entry", () => {
-    expect(() => parseCeiling("mapek.cc, bad*domain")).toThrow(/MAPEK_MAIL_DOMAIN_CEILING/);
   });
 });
 
 describe("checkRecipients", () => {
-  it("reports folder and ceiling decisions separately", () => {
-    const [a, b, c] = checkRecipients(
-      ["map@mapek.cc", "cfo@forza.com", "x@evil.com"],
-      ["mapek.cc", "forza.com", "evil.com"],
-      ["mapek.cc", "forza.com"],
+  it("reports the first list that blocks each recipient", () => {
+    const master = { file: "/home/map/.mapek-mail.json", patterns: ["mapek.cc", "forza.com", "aldenglobal.com"] };
+    const forza = { file: "/home/map/forza/.mapek-mail.json", patterns: ["mapek.cc", "forza.com", "evil.com"] };
+    const [a, b, c, d] = checkRecipients(
+      ["map@mapek.cc", "cfo@forza.com", "x@aldenglobal.com", "y@evil.com"],
+      [master, forza],
     );
-    expect(a).toMatchObject({ allowedByFolder: true, allowedByCeiling: true });
-    expect(b).toMatchObject({ allowedByFolder: true, allowedByCeiling: true });
-    expect(c).toMatchObject({ allowedByFolder: true, allowedByCeiling: false });
+    expect(a?.blockedBy).toBeUndefined();
+    expect(b?.blockedBy).toBeUndefined();
+    expect(c?.blockedBy).toBe(forza);
+    expect(d?.blockedBy).toBe(master);
   });
 });

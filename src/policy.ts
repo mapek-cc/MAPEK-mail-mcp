@@ -47,40 +47,52 @@ export function matchesAny(domain: string, patterns: readonly string[]): boolean
 }
 
 /**
- * The ceiling is the server-level list of domains this machine may ever email, set through
- * the MAPEK_MAIL_DOMAIN_CEILING environment variable. Folder files choose which of those
- * apply where; they can never add a domain the ceiling doesn't allow. That matters because a
- * coding agent can write a `.mapek-mail.json` into its own working folder.
- *
- * Returns undefined when the variable is unset, so the caller can refuse to send.
+ * The domains matched by both patterns, as a single pattern, or undefined if none.
+ * Two of these patterns always intersect to one pattern or nothing:
+ *   "*"   ∩ p        = p
+ *   d     ∩ p        = d when d matches p
+ *   "*.x" ∩ "*.y"    = the narrower one when one is a subdomain of (or equal to) the other
  */
-export function parseCeiling(raw: string | undefined): string[] | undefined {
-  if (raw === undefined || raw.trim() === "") return undefined;
-  return raw
-    .split(/[\s,;]+/)
-    .filter(Boolean)
-    .map((p) => normalizeDomainPattern(p, "MAPEK_MAIL_DOMAIN_CEILING"));
+export function intersectPatterns(a: string, b: string): string | undefined {
+  if (a === "*") return b;
+  if (b === "*") return a;
+  const aWild = a.startsWith("*.");
+  const bWild = b.startsWith("*.");
+  if (!aWild) return matchesPattern(a, b) ? a : undefined;
+  if (!bWild) return matchesPattern(b, a) ? b : undefined;
+  const x = a.slice(2);
+  const y = b.slice(2);
+  if (x === y || x.endsWith(`.${y}`)) return a;
+  if (y.endsWith(`.${x}`)) return b;
+  return undefined;
+}
+
+/** The domains allowed by both lists. */
+export function intersectLists(a: readonly string[], b: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const pa of a) for (const pb of b) {
+    const p = intersectPatterns(pa, pb);
+    if (p) out.add(p);
+  }
+  return [...out];
+}
+
+export interface DomainList {
+  file: string;
+  patterns: string[];
 }
 
 export interface RecipientCheck {
   email: string;
   domain: string;
-  allowedByFolder: boolean;
-  allowedByCeiling: boolean;
+  /** The first list (master first) that doesn't allow this domain; undefined when allowed. */
+  blockedBy?: DomainList;
 }
 
-export function checkRecipients(
-  recipients: readonly string[],
-  folderDomains: readonly string[],
-  ceiling: readonly string[],
-): RecipientCheck[] {
+/** A recipient is allowed only when every list allows it: the master list and each narrower one. */
+export function checkRecipients(recipients: readonly string[], lists: readonly DomainList[]): RecipientCheck[] {
   return recipients.map((email) => {
     const domain = domainOf(email);
-    return {
-      email,
-      domain,
-      allowedByFolder: matchesAny(domain, folderDomains),
-      allowedByCeiling: matchesAny(domain, ceiling),
-    };
+    return { email, domain, blockedBy: lists.find((l) => !matchesAny(domain, l.patterns)) };
   });
 }

@@ -82,7 +82,8 @@ export async function loadAttachments(
 
     if (!isSameOrInside(real, scope)) {
       throw new PolicyError(
-        `Attachment ${requestedPath} is outside ${scope}, the folder governed by the nearest .mapek-mail.json.`,
+        `Attachment ${requestedPath} is outside ${scope}. Attachments must come from the folder of the nearest ` +
+          ".mapek-mail.json (or the working folder, when no file sits between it and the root).",
       );
     }
 

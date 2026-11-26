@@ -9,15 +9,11 @@ import { checkRecipients, PolicyError } from "./policy.js";
 import type { MailSender } from "./sendgrid.js";
 
 export const SERVER_NAME = "mapek-mail";
-export const SERVER_VERSION = "1.0.0";
+export const SERVER_VERSION = "1.1.0";
 
 export interface ServerOptions {
   /** Undefined when SENDGRID_API_KEY is missing; dry runs still work. */
   sender?: MailSender;
-  /** Server-level domain ceiling. Undefined means "not configured", which blocks sending. */
-  ceiling?: string[];
-  /** Set when MAPEK_MAIL_DOMAIN_CEILING could not be parsed. */
-  ceilingError?: string;
   maxTotalAttachmentBytes: number;
   /**
    * Used when the tool call gives no working directory and the client exposes no roots.
@@ -43,8 +39,9 @@ export function createServer(options: ServerOptions): McpServer {
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
       instructions:
-        `Sends email through SendGrid. Sender and allowed recipient domains come from ${fileName} files ` +
-        "found by walking up from the working directory. Attach files by path; never base64-encode them yourself.",
+        `Sends email through SendGrid. The sender comes from the nearest ${fileName}; the recipient domains ` +
+        `allowed are set in ~/${fileName} and can only be narrowed by files closer to the working directory. ` +
+        "Attach files by path; never base64-encode them yourself.",
     },
   );
 
@@ -88,7 +85,8 @@ export function createServer(options: ServerOptions): McpServer {
       title: "Send email via SendGrid",
       description:
         "Sends an email through SendGrid, optionally with files attached. The From address and the domains you " +
-        `may send to are set by ${fileName} files, not by you. Leave "to" empty to send to the configured default ` +
+        `may send to are set by ${fileName} files, not by you, and you cannot widen them by writing one. ` +
+        'Leave "to" empty to send to the configured default ' +
         "recipient. Pass attachments as file paths; the server reads and encodes them. Use dryRun to check a " +
         "message against the rules without sending it.",
       inputSchema: {
@@ -114,33 +112,28 @@ export function createServer(options: ServerOptions): McpServer {
         const start = await startDirectory(args.workingDirectory);
         const cfg = await resolve(start);
 
-        if (cfg.files.length === 0 || !cfg.scopeDirectory) {
-          return fail(`No ${fileName} found in ${cfg.startDirectory} or any parent up to ${cfg.stopDirectory}.`);
-        }
-        if (!cfg.from) return fail(`None of the ${fileName} files found sets "from".\n${listFiles(cfg)}`);
-        if (!cfg.allowedDomains) {
-          return fail(`None of the ${fileName} files found sets "allowedDomains".\n${listFiles(cfg)}`);
-        }
-        if (options.ceilingError) return fail(options.ceilingError);
-        if (!options.ceiling) {
+        if (!cfg.homeFileFound) {
           return fail(
-            "MAPEK_MAIL_DOMAIN_CEILING is not set on the server, so no email can be sent. Set it to the " +
-              'domains this machine may ever email (comma-separated), or to "*" to rely on the folder files alone.',
+            `${cfg.homeFile} not found. It is required: its "allowedDomains" is the master list of domains ` +
+              "this machine may email.",
           );
         }
+        if (!cfg.effectiveDomains) {
+          return fail(`${cfg.homeFile} must set "allowedDomains": it is the master list of domains this machine may email.`);
+        }
+        if (!cfg.from) return fail(`None of the ${fileName} files found sets "from".\n${listFiles(cfg)}`);
 
         const recipients = args.to === undefined ? cfg.defaultTo?.value : [args.to].flat();
         if (!recipients?.length) {
           return fail(`No recipient given and no "defaultTo" set in any ${fileName}.\n${listFiles(cfg)}`);
         }
 
-        const checks = checkRecipients(recipients, cfg.allowedDomains.value, options.ceiling);
-        const denied = checks.filter((c) => !c.allowedByFolder || !c.allowedByCeiling);
+        const denied = checkRecipients(recipients, cfg.domainLists).filter((c) => c.blockedBy);
         if (denied.length) {
           const lines = denied.map((c) =>
-            !c.allowedByFolder
-              ? `- ${c.email}: ${c.domain} is not in allowedDomains (${cfg.allowedDomains!.file})`
-              : `- ${c.email}: ${c.domain} is not allowed by the server's MAPEK_MAIL_DOMAIN_CEILING`,
+            c.blockedBy!.file === cfg.homeFile
+              ? `- ${c.email}: ${c.domain} is not in the master list (${cfg.homeFile})`
+              : `- ${c.email}: ${c.domain} is excluded by ${c.blockedBy!.file}`,
           );
           return fail(`Not sent. These recipients are not allowed:\n${lines.join("\n")}`);
         }
@@ -182,11 +175,22 @@ export function createServer(options: ServerOptions): McpServer {
 function describeSettings(cfg: ResolvedFolderConfig, options: ServerOptions): string {
   const v = <T>(s: { value: T; file: string } | undefined, show: (x: T) => string) =>
     s ? `${show(s.value)}   (from ${s.file})` : "(not set)";
-  const ceiling = options.ceilingError
-    ? `invalid: ${options.ceilingError}`
-    : options.ceiling
-      ? options.ceiling.join(", ")
-      : "(not set: sending is blocked)";
+  const list = (patterns: readonly string[]) => (patterns.length ? patterns.join(", ") : "(none)");
+
+  const domains: string[] = [];
+  if (!cfg.homeFileFound) {
+    domains.push(`Allowed domains:   none: ${cfg.homeFile} not found, so sending is blocked`);
+  } else if (!cfg.effectiveDomains) {
+    domains.push(`Allowed domains:   none: ${cfg.homeFile} doesn't set allowedDomains, so sending is blocked`);
+  } else {
+    domains.push(`Allowed domains:   ${list(cfg.effectiveDomains)}`);
+    cfg.domainLists.forEach((l, i) =>
+      domains.push(`  ${i === 0 ? "master list:" : "narrowed by:"}     ${list(l.patterns)}   (${l.file})`),
+    );
+    cfg.ignoredDomains.forEach((d) =>
+      domains.push(`  ignored:         ${d.pattern} in ${d.file} (not in the master list or an outer file)`),
+    );
+  }
 
   return [
     `Working directory: ${cfg.startDirectory}`,
@@ -194,9 +198,8 @@ function describeSettings(cfg: ResolvedFolderConfig, options: ServerOptions): st
     `From:              ${v(cfg.from, (x) => x)}`,
     `From name:         ${v(cfg.fromName, (x) => x)}`,
     `Default to:        ${v(cfg.defaultTo, (x) => x.join(", "))}`,
-    `Allowed domains:   ${v(cfg.allowedDomains, (x) => x.join(", "))}`,
-    `Server ceiling:    ${ceiling}`,
-    `Attachments from:  ${cfg.scopeDirectory ?? "(no config file found)"}`,
+    ...domains,
+    `Attachments from:  ${cfg.scopeDirectory}`,
     `Max attachments:   ${formatBytes(options.maxTotalAttachmentBytes)} total`,
     `SendGrid key:      ${options.sender ? "set" : "NOT set"}`,
     listFiles(cfg),

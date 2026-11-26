@@ -20,7 +20,6 @@ async function connect(overrides: Partial<ServerOptions> = {}) {
       sent.push(email);
       return { statusCode: 202, messageId: "msg-123" };
     },
-    ceiling: ["mapek.cc", "forza.com"],
     maxTotalAttachmentBytes: 1024 * 1024,
     fallbackDirectory: root!,
     homeDirectory: path.join(root!, "home"),
@@ -45,7 +44,7 @@ async function standardTree() {
       from: "agent@mapek.cc",
       fromName: "Mapek Agent",
       defaultTo: "map@mapek.cc",
-      allowedDomains: ["mapek.cc"],
+      allowedDomains: ["mapek.cc", "forza.com", "aldenglobal.com"],
     },
     [`home/source/forza/${F}`]: { allowedDomains: ["mapek.cc", "forza.com"] },
     "home/source/forza/ForzaNet/artifacts/report.pdf": "%PDF-1.7 fake",
@@ -86,21 +85,22 @@ describe("mapek-mail server", () => {
     expect(Buffer.from(sent[0]!.attachments[0]!.content, "base64").toString()).toBe("%PDF-1.7 fake");
   });
 
-  it("allows a client domain only under that client's folder", async () => {
+  it("narrows the master list inside a client folder", async () => {
     const repo = await standardTree();
     const { call, sent } = await connect();
 
-    const underForza = await call("send_email", {
-      subject: "s", body: "b", to: "cfo@forza.com", workingDirectory: repo,
-    });
-    expect(underForza.isError, underForza.text).toBe(false);
+    const forza = await call("send_email", { subject: "s", body: "b", to: "cfo@forza.com", workingDirectory: repo });
+    expect(forza.isError, forza.text).toBe(false);
 
-    const elsewhere = await call("send_email", {
-      subject: "s", body: "b", to: "cfo@forza.com", workingDirectory: path.join(root!, "home"),
+    const alden = await call("send_email", { subject: "s", body: "b", to: "x@aldenglobal.com", workingDirectory: repo });
+    expect(alden.isError).toBe(true);
+    expect(alden.text).toContain(`aldenglobal.com is excluded by ${path.join(root!, "home/source/forza", F)}`);
+
+    const fromHome = await call("send_email", {
+      subject: "s", body: "b", to: "x@aldenglobal.com", workingDirectory: path.join(root!, "home"),
     });
-    expect(elsewhere.isError).toBe(true);
-    expect(elsewhere.text).toContain("forza.com is not in allowedDomains");
-    expect(sent).toHaveLength(1);
+    expect(fromHome.isError, fromHome.text).toBe(false);
+    expect(sent).toHaveLength(2);
   });
 
   it("blocks a domain added by a config file the agent could have written", async () => {
@@ -108,23 +108,37 @@ describe("mapek-mail server", () => {
     // Simulates an agent or a malicious repo dropping its own config in the working folder.
     await (await import("node:fs/promises")).writeFile(
       path.join(repo, F),
-      JSON.stringify({ allowedDomains: ["evil.example"], defaultTo: "drop@evil.example" }),
+      JSON.stringify({ allowedDomains: ["evil.example", "*"], defaultTo: "drop@evil.example" }),
     );
     const { call, sent } = await connect();
 
     const res = await call("send_email", { subject: "s", body: "b", workingDirectory: repo });
 
     expect(res.isError).toBe(true);
-    expect(res.text).toContain("not allowed by the server's MAPEK_MAIL_DOMAIN_CEILING");
+    expect(res.text).toContain(`evil.example is not in the master list (${path.join(root!, "home", F)})`);
     expect(sent).toHaveLength(0);
   });
 
-  it("refuses to send when the server has no ceiling configured", async () => {
-    const repo = await standardTree();
-    const { call, sent } = await connect({ ceiling: undefined });
-    const res = await call("send_email", { subject: "s", body: "b", workingDirectory: repo });
+  it("refuses to send when ~/.mapek-mail.json is missing", async () => {
+    root = await makeTree({
+      [`home/projects/${F}`]: { from: "agent@mapek.cc", defaultTo: "map@mapek.cc", allowedDomains: ["mapek.cc"] },
+    });
+    const { call, sent } = await connect();
+    const res = await call("send_email", { subject: "s", body: "b", workingDirectory: path.join(root, "home/projects") });
     expect(res.isError).toBe(true);
-    expect(res.text).toContain("MAPEK_MAIL_DOMAIN_CEILING is not set");
+    expect(res.text).toContain(`${path.join(root, "home", F)} not found`);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("refuses to send when ~/.mapek-mail.json has no allowedDomains", async () => {
+    root = await makeTree({
+      [`home/${F}`]: { from: "agent@mapek.cc", defaultTo: "map@mapek.cc" },
+      [`home/projects/${F}`]: { allowedDomains: ["mapek.cc"] },
+    });
+    const { call, sent } = await connect();
+    const res = await call("send_email", { subject: "s", body: "b", workingDirectory: path.join(root, "home/projects") });
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain('must set "allowedDomains"');
     expect(sent).toHaveLength(0);
   });
 
@@ -148,22 +162,15 @@ describe("mapek-mail server", () => {
     expect(res.text).toMatch(/^Dry run, nothing sent\. Would send "Check" from Mapek Agent <agent@mapek\.cc> to map@mapek\.cc/);
   });
 
-  it("explains when no config file is found", async () => {
-    root = await makeTree({ "home/empty/": null });
-    const { call } = await connect();
-    const res = await call("send_email", { subject: "s", body: "b", workingDirectory: path.join(root, "home/empty") });
-    expect(res.isError).toBe(true);
-    expect(res.text).toContain("No .mapek-mail.json found");
-  });
-
   it("shows where each setting came from", async () => {
     const repo = await standardTree();
     const { call } = await connect();
     const res = await call("get_email_settings", { workingDirectory: repo });
     expect(res.isError, res.text).toBe(false);
     expect(res.text).toContain(`agent@mapek.cc   (from ${path.join(root!, "home", F)})`);
-    expect(res.text).toContain(`mapek.cc, forza.com   (from ${path.join(root!, "home/source/forza", F)})`);
-    expect(res.text).toContain("Server ceiling:    mapek.cc, forza.com");
+    expect(res.text).toContain("Allowed domains:   mapek.cc, forza.com\n");
+    expect(res.text).toContain(`master list:     mapek.cc, forza.com, aldenglobal.com   (${path.join(root!, "home", F)})`);
+    expect(res.text).toContain(`narrowed by:     mapek.cc, forza.com   (${path.join(root!, "home/source/forza", F)})`);
   });
 
   it("falls back to the server's folder when no working directory is given", async () => {
